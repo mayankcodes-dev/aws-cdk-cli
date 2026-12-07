@@ -224,6 +224,8 @@ export class TemplateAndChangeSetDiffMerger {
       propertyDiff.isDifferent = true;
       change.setPropertyChange(propertyName, propertyDiff);
     }
+
+    this.applyChangeSetTagChange(resourceChange, change);
   }
 
   /**
@@ -310,6 +312,15 @@ export class TemplateAndChangeSetDiffMerger {
       newResource = fromDetails.newResource;
     }
 
+    if ((oldResource === undefined || newResource === undefined) && this.hasChangeSetTagChange(rc)) {
+      // Non-property attribute changes such as stack-level tags do not populate template
+      // properties in BeforeContext/AfterContext or Details, so synthesize an empty resource
+      // shell to allow applyChangeSetTagChange to attach the tag modification below.
+      const type = resourceType ?? TemplateAndChangeSetDiffMerger.UNKNOWN_RESOURCE_TYPE;
+      oldResource = { Type: type, Properties: {} };
+      newResource = { Type: type, Properties: {} };
+    }
+
     if (oldResource === undefined || newResource === undefined) {
       return undefined;
     }
@@ -328,8 +339,91 @@ export class TemplateAndChangeSetDiffMerger {
     // Refine the change impact (replacement vs. update) using the change set, exactly like we do
     // for resources that originate from the template diff.
     this.overrideDiffResourceChangeImpactWithChangeSetChangeImpact(rc.LogicalResourceId!, resourceDiff);
+    this.applyChangeSetTagChange(rc, resourceDiff);
 
     return resourceDiff;
+  }
+
+  /**
+   * Whether a `Modify` change set entry includes a non-property `Tags` attribute change
+   * (such as stack-level tag changes propagated by CloudFormation).
+   *
+   * Resource-level `Properties.Tags` changes carry `Attribute: 'Properties'` and `Name: 'Tags'`
+   * and are handled via the property diff path.
+   */
+  private hasChangeSetTagChange(
+    resourceChange: ChangeSetResourceChange | undefined,
+    existingDiff?: types.ResourceDifference,
+  ): boolean {
+    if (resourceChange?.Action !== 'Modify') {
+      return false;
+    }
+
+    const details = resourceChange.Details ?? [];
+    if (details.some(detail => detail.Target?.Attribute === 'Tags')) {
+      return true;
+    }
+
+    const hasPropertyTagsDetail = details.some(
+      detail => detail.Target?.Attribute === 'Properties' && detail.Target.Name === 'Tags',
+    );
+    return (resourceChange.Scope?.includes('Tags') ?? false)
+      && !hasPropertyTagsDetail
+      && !existingDiff?.propertyUpdates.Tags;
+  }
+
+  /**
+   * Record a non-property `Tags` modification (such as a stack-level tag update) from the change
+   * set onto `resourceDiff.otherDiffs` so `fullDiff` surfaces it even when templates match.
+   */
+  private applyChangeSetTagChange(
+    resourceChange: ChangeSetResourceChange | undefined,
+    resourceDiff: types.ResourceDifference,
+  ) {
+    if (!resourceChange || resourceDiff.otherChanges.Tags || !this.hasChangeSetTagChange(resourceChange, resourceDiff)) {
+      return;
+    }
+
+    const details = resourceChange.Details ?? [];
+    const tagDetails = details.filter(detail => detail.Target?.Attribute === 'Tags');
+    const hasPropertyDetails = details.some(detail => detail.Target?.Attribute === 'Properties');
+
+    let changeImpact: types.ResourceImpact = types.ResourceImpact.WILL_UPDATE;
+    let oldValue: any = {};
+    let newValue: any = {};
+    let forceDifferent = true;
+
+    if (tagDetails.length > 0) {
+      const resourceFallbackImpact = !hasPropertyDetails
+        ? replacementImpact(resourceChange.Replacement)
+        : types.ResourceImpact.WILL_UPDATE;
+
+      changeImpact = tagDetails.reduce<types.ResourceImpact>((worst, detail) => {
+        const impact = detail.Target?.RequiresRecreation !== undefined
+          ? (changeImpactForReplacementMode(TemplateAndChangeSetDiffMerger.determineChangeSetReplacementMode(detail))
+            ?? types.ResourceImpact.WILL_UPDATE)
+          : resourceFallbackImpact;
+        return worstTagImpact(worst, impact);
+      }, types.ResourceImpact.WILL_UPDATE);
+
+      const beforeRaw = tagDetails.find(detail => detail.Target?.BeforeValue !== undefined)?.Target?.BeforeValue;
+      const afterRaw = tagDetails.find(detail => detail.Target?.AfterValue !== undefined)?.Target?.AfterValue;
+      if (beforeRaw !== undefined || afterRaw !== undefined) {
+        oldValue = beforeRaw !== undefined ? tryJsonParse(beforeRaw) : {};
+        newValue = afterRaw !== undefined ? tryJsonParse(afterRaw) : {};
+        forceDifferent = beforeRaw === undefined || afterRaw === undefined;
+      }
+    } else if (!hasPropertyDetails) {
+      changeImpact = replacementImpact(resourceChange.Replacement);
+    }
+
+    const tagDiff = new types.PropertyDifference<any>(oldValue, newValue, { changeImpact });
+    if (forceDifferent) {
+      tagDiff.isDifferent = true;
+    }
+    if (tagDiff.isDifferent) {
+      resourceDiff.setOtherChange('Tags', tagDiff);
+    }
   }
 
   /**
@@ -536,6 +630,31 @@ function changeImpactForReplacementMode(replacementMode: types.ReplacementModes 
     default:
       return undefined;
   }
+}
+
+function replacementImpact(replacement: ChangeSetResourceChange['Replacement']): types.ResourceImpact {
+  switch (replacement) {
+    case 'True':
+      return types.ResourceImpact.WILL_REPLACE;
+    case 'Conditional':
+      return types.ResourceImpact.MAY_REPLACE;
+    default:
+      return types.ResourceImpact.WILL_UPDATE;
+  }
+}
+
+function worstTagImpact(a: types.ResourceImpact, b: types.ResourceImpact): types.ResourceImpact {
+  const rank = (impact: types.ResourceImpact) => {
+    switch (impact) {
+      case types.ResourceImpact.WILL_REPLACE:
+        return 3;
+      case types.ResourceImpact.MAY_REPLACE:
+        return 2;
+      default:
+        return 1;
+    }
+  };
+  return rank(a) >= rank(b) ? a : b;
 }
 
 /**

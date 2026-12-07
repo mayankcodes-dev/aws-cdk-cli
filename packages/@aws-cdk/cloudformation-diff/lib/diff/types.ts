@@ -731,7 +731,10 @@ export class ResourceDifference implements IDifference<Resource> {
 
     // Base impact (before we mix in the worst of the property impacts);
     // WILL_UPDATE if we have "other" changes, NO_CHANGE if there are no "other" changes.
-    const baseImpact = Object.keys(this.otherChanges).length > 0 ? ResourceImpact.WILL_UPDATE : ResourceImpact.NO_CHANGE;
+    const otherChanges = Object.values(this.otherChanges);
+    const baseImpact = otherChanges
+      .map(elt => isPropertyDifference(elt) ? elt.changeImpact : ResourceImpact.WILL_UPDATE)
+      .reduce(worstImpact, otherChanges.length > 0 ? ResourceImpact.WILL_UPDATE : ResourceImpact.NO_CHANGE);
 
     return Object.values(this.propertyDiffs)
       .map(elt => elt.changeImpact)

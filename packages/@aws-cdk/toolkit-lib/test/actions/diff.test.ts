@@ -899,6 +899,61 @@ describe('diff', () => {
       }));
     });
 
+    test('ChangeSet diff surfaces stack-level tag modifications when templates are identical (issue #1960)', async () => {
+      // GIVEN - deployed and generated templates are identical; only stack-level tags changed
+      jest.spyOn(deployments.Deployments.prototype, 'readCurrentTemplateWithNestedStacks').mockImplementation(async (stack) => ({
+        deployedRootTemplate: stack.template,
+        nestedStacks: {} as any,
+      }));
+      givenChangeSetCanBeCreated('Stack1');
+
+      mockCloudFormationClient.on(DescribeChangeSetCommand).resolves({
+        Status: 'CREATE_COMPLETE',
+        ExecutionStatus: 'AVAILABLE',
+        Changes: [
+          {
+            Type: 'Resource',
+            ResourceChange: {
+              Action: 'Modify',
+              LogicalResourceId: 'MyBucketF68F3FF0',
+              ResourceType: 'AWS::S3::Bucket',
+              Replacement: 'False',
+              Scope: ['Tags'],
+              Details: [
+                {
+                  Target: { Attribute: 'Tags' },
+                  Evaluation: 'Static',
+                  ChangeSource: 'DirectModification',
+                },
+              ],
+              BeforeContext: '{"Properties":{"BucketName":"my-bucket"}}',
+              AfterContext: '{"Properties":{"BucketName":"my-bucket"}}',
+            },
+          },
+        ],
+      });
+
+      // WHEN
+      const cx = await cdkOutFixture(toolkit, 'stack-with-bucket');
+      const result = await toolkit.diff(cx, {
+        stacks: { strategy: StackSelectionStrategy.ALL_STACKS },
+        method: DiffMethod.ChangeSet({ fallbackToTemplate: false }),
+      });
+
+      // THEN
+      expect(result.Stack1.differenceCount).toBe(1);
+      const bucketChange = result.Stack1.resources.get('MyBucketF68F3FF0');
+      expect(bucketChange.isDifferent).toBe(true);
+      expect(bucketChange.changeImpact).toEqual(ResourceImpact.WILL_UPDATE);
+      expect(bucketChange.otherChanges.Tags?.isDifferent).toBe(true);
+      expect(ioHost.notifySpy).toHaveBeenCalledWith(expect.objectContaining({
+        action: 'diff',
+        level: 'result',
+        code: 'CDK_TOOLKIT_I4001',
+        message: expect.stringContaining('✨ Number of stacks with differences: 1'),
+      }));
+    });
+
     test('ChangeSet diff treats DELETE_IN_PROGRESS stack as non-existent', async () => {
       // GIVEN - stack is in DELETE_IN_PROGRESS (from a previous diff cleanup)
       jest.spyOn(deployments.Deployments.prototype, 'stackExists').mockResolvedValue(true);

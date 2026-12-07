@@ -1,6 +1,6 @@
 import type { ResourceChangeDetail } from '@aws-sdk/client-cloudformation';
 import * as utils from './util';
-import { PropertyDifference, ResourceDifference, ResourceImpact, fullDiff } from '../lib';
+import { PropertyDifference, ResourceDifference, ResourceImpact, formatDifferences, fullDiff } from '../lib';
 import { TemplateAndChangeSetDiffMerger } from '../lib/diff/template-and-changeset-diff-merger';
 
 describe('fullDiff tests that include changeset', () => {
@@ -1266,6 +1266,207 @@ describe('fullDiff tests that include changeset', () => {
 
       // THEN
       expect(differences.resources.differenceCount).toBe(0);
+    });
+
+    test('surfaces stack-level tag changes when templates and BeforeContext/AfterContext are identical (issue #1960)', () => {
+      // GIVEN identical templates (a stack-level tag change does not appear in template JSON)
+      const template = {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue', Properties: { QueueName: 'my-queue' } },
+        },
+      };
+
+      // WHEN CloudFormation reports Modify with Scope: ['Tags'] and equal property contexts
+      const differences = fullDiff(JSON.parse(JSON.stringify(template)), JSON.parse(JSON.stringify(template)), {
+        Changes: [
+          {
+            Type: 'Resource',
+            ResourceChange: {
+              Action: 'Modify',
+              LogicalResourceId: 'Queue',
+              ResourceType: 'AWS::SQS::Queue',
+              Replacement: 'False',
+              Scope: ['Tags'],
+              Details: [
+                {
+                  Target: { Attribute: 'Tags', RequiresRecreation: 'Never' },
+                  Evaluation: 'Static',
+                  ChangeSource: 'DirectModification',
+                },
+              ],
+              BeforeContext: '{"Properties":{"QueueName":"my-queue"}}',
+              AfterContext: '{"Properties":{"QueueName":"my-queue"}}',
+            },
+          },
+        ],
+      });
+
+      // THEN
+      expect(differences.resources.differenceCount).toBe(1);
+      const queueDiff = differences.resources.get('Queue');
+      expect(queueDiff.changeImpact).toBe(ResourceImpact.WILL_UPDATE);
+      expect(queueDiff.otherChanges.Tags?.isDifferent).toBe(true);
+
+      const chunks: string[] = [];
+      const stream = {
+        write: (chunk: any) => Boolean(chunks.push(String(chunk))),
+      } as NodeJS.WritableStream;
+      formatDifferences(stream, differences);
+      const rendered = chunks.join('');
+      expect(rendered).toContain('AWS::SQS::Queue');
+      expect(rendered).toContain('Queue');
+      expect(rendered).toContain('Tags');
+    });
+
+    test('surfaces stack-level tag changes without BeforeContext/AfterContext when RequiresRecreation is omitted', () => {
+      // GIVEN identical templates and a plain-style Details entry without RequiresRecreation
+      const template = {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue', Properties: { QueueName: 'my-queue' } },
+        },
+      };
+
+      // WHEN
+      const differences = fullDiff(JSON.parse(JSON.stringify(template)), JSON.parse(JSON.stringify(template)), {
+        Changes: [
+          {
+            Type: 'Resource',
+            ResourceChange: {
+              Action: 'Modify',
+              LogicalResourceId: 'Queue',
+              ResourceType: 'AWS::SQS::Queue',
+              Replacement: 'False',
+              Scope: ['Tags'],
+              Details: [
+                {
+                  Target: { Attribute: 'Tags' },
+                  Evaluation: 'Static',
+                  ChangeSource: 'DirectModification',
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      // THEN - treated as update (not falsely flagged MAY_REPLACE)
+      expect(differences.resources.differenceCount).toBe(1);
+      const queueDiff = differences.resources.get('Queue');
+      expect(queueDiff.changeImpact).toBe(ResourceImpact.WILL_UPDATE);
+      expect(queueDiff.otherChanges.Tags?.isDifferent).toBe(true);
+    });
+
+    test('surfaces Scope-only Tags modifications with replacement status from ResourceChange', () => {
+      const template = {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue', Properties: { QueueName: 'my-queue' } },
+        },
+      };
+
+      const differences = fullDiff(JSON.parse(JSON.stringify(template)), JSON.parse(JSON.stringify(template)), {
+        Changes: [
+          {
+            Type: 'Resource',
+            ResourceChange: {
+              Action: 'Modify',
+              LogicalResourceId: 'Queue',
+              ResourceType: 'AWS::SQS::Queue',
+              Replacement: 'True',
+              Scope: ['Tags'],
+              Details: [],
+            },
+          },
+        ],
+      });
+
+      expect(differences.resources.differenceCount).toBe(1);
+      const queueDiff = differences.resources.get('Queue');
+      expect(queueDiff.changeImpact).toBe(ResourceImpact.WILL_REPLACE);
+      expect(queueDiff.otherChanges.Tags?.isDifferent).toBe(true);
+    });
+
+    test('adds stack-level Tags change onto a resource already present in the template diff', () => {
+      const currentTemplate = {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue', Properties: { VisibilityTimeout: 30 } },
+        },
+      };
+      const newTemplate = {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue', Properties: { VisibilityTimeout: 60 } },
+        },
+      };
+
+      const differences = fullDiff(currentTemplate, newTemplate, {
+        Changes: [
+          {
+            Type: 'Resource',
+            ResourceChange: {
+              Action: 'Modify',
+              LogicalResourceId: 'Queue',
+              ResourceType: 'AWS::SQS::Queue',
+              Replacement: 'False',
+              Scope: ['Properties', 'Tags'],
+              Details: [
+                {
+                  Target: { Attribute: 'Properties', Name: 'VisibilityTimeout', RequiresRecreation: 'Never' },
+                  Evaluation: 'Static',
+                  ChangeSource: 'DirectModification',
+                },
+                {
+                  Target: { Attribute: 'Tags' },
+                  Evaluation: 'Static',
+                  ChangeSource: 'DirectModification',
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      expect(differences.resources.differenceCount).toBe(1);
+      const queueDiff = differences.resources.get('Queue');
+      expect(queueDiff.propertyUpdates.VisibilityTimeout).toBeDefined();
+      expect(queueDiff.otherChanges.Tags?.isDifferent).toBe(true);
+    });
+
+    test('does not duplicate resource-level Properties.Tags changes as otherChanges.Tags', () => {
+      const currentTemplate = {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue', Properties: { Tags: [{ Key: 'k', Value: 'v1' }] } },
+        },
+      };
+      const newTemplate = {
+        Resources: {
+          Queue: { Type: 'AWS::SQS::Queue', Properties: { Tags: [{ Key: 'k', Value: 'v2' }] } },
+        },
+      };
+
+      const differences = fullDiff(currentTemplate, newTemplate, {
+        Changes: [
+          {
+            Type: 'Resource',
+            ResourceChange: {
+              Action: 'Modify',
+              LogicalResourceId: 'Queue',
+              ResourceType: 'AWS::SQS::Queue',
+              Replacement: 'False',
+              Scope: ['Tags'],
+              Details: [
+                {
+                  Target: { Attribute: 'Properties', Name: 'Tags', RequiresRecreation: 'Never' },
+                  Evaluation: 'Static',
+                  ChangeSource: 'DirectModification',
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      const queueDiff = differences.resources.get('Queue');
+      expect(queueDiff.propertyUpdates.Tags).toBeDefined();
+      expect(queueDiff.otherChanges.Tags).toBeUndefined();
     });
 
     test('surfaces a change set change for a resource present-but-unchanged in the template diff', () => {
